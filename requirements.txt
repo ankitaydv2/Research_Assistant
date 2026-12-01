@@ -1,0 +1,25 @@
+# Multi-agent orchestration
+langgraph
+langchain
+langchain-core
+langchain-ollama
+
+# Document processing
+pymupdf
+
+# Embeddings and vector database
+sentence-transformers
+chromadb
+
+# Frontend & data display
+streamlit
+pandas
+
+# Report generation
+python-docx
+
+# Environment, validation, and testing
+python-dotenv
+pydantic
+pytest
+httpx

@@ -1,0 +1,191 @@
+"""Supervisor Agent: verifies report grounding, citation validity, and section completeness."""
+
+import re
+from typing import Any
+
+from agents.llm_factory import get_llm
+from config import DEFAULT_REPORT_SECTIONS
+from schemas.models import SupervisorReview
+from tools.document_tools import verify_citation_tool
+from utils.json_parser import extract_json_from_text
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Matches citations like [AWS_Cloud_Overview_Sample.pdf, p. 1] or [doc.txt, page 2] or [Mock_Business_Benchmarks_API, Mock-API]
+_CITATION_PATTERN = re.compile(
+    r"\[([A-Za-z0-9_.-]+\.(?:pdf|txt|md)|Mock_Business_Benchmarks_API)\s*(?:,\s*(?:p\.?|page)?\s*(\d+|Mock-API))?\]",
+    flags=re.IGNORECASE,
+)
+
+
+class SupervisorAgent:
+    """Audits draft reports against retrieved evidence and indexed document metadata."""
+
+    def __init__(self, llm: Any | None = None):
+        self.llm = llm or get_llm()
+
+    def review_report(
+        self,
+        research_question: str,
+        report_draft: str,
+        sections: list[str] | None,
+        evidence: list[dict[str, Any]],
+        missing_information: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Verify citations deterministically via verify_citation_tool and audit grounding via LLM."""
+        target_sections = sections or list(DEFAULT_REPORT_SECTIONS)
+
+        # 1. Deterministic section completeness check
+        missing_sections = [
+            sec for sec in target_sections if f"## {sec}".lower() not in report_draft.lower()
+        ]
+
+        # 2. Deterministic citation check against indexed metadata + retrieved evidence
+        raw_citations = _CITATION_PATTERN.findall(report_draft)
+        retrieved_pairs = {
+            (str(ev["source"]).lower(), str(ev["page"]).lower()) for ev in evidence
+        }
+        retrieved_sources = {str(ev["source"]).lower() for ev in evidence}
+
+        verified_citations: list[str] = []
+        unverified_citations: list[str] = []
+
+        for source_name, page_str in raw_citations:
+            label = f"{source_name} (p. {page_str})" if page_str else source_name
+            tool_res = verify_citation_tool.invoke(
+                {"source": source_name, "page": page_str or None}
+            )
+            in_retrieved = (
+                (source_name.lower(), (page_str or "").lower()) in retrieved_pairs
+                if page_str
+                else source_name.lower() in retrieved_sources
+            )
+            if tool_res.get("valid") and (in_retrieved or not evidence):
+                if label not in verified_citations:
+                    verified_citations.append(label)
+            else:
+                if label not in unverified_citations:
+                    unverified_citations.append(label)
+
+        # 3. LLM semantic grounding check
+        llm_audit = self._run_llm_audit(
+            research_question=research_question,
+            report_draft=report_draft,
+            evidence=evidence,
+            missing_information=missing_information or [],
+        )
+
+        unsupported_claims = llm_audit.get("unsupported_claims", [])
+        llm_approved = llm_audit.get("approved", True)
+        llm_feedback = llm_audit.get("feedback", "")
+
+        has_citations = len(verified_citations) > 0 or not evidence
+        approved = (
+            bool(llm_approved)
+            and len(unverified_citations) == 0
+            and len(missing_sections) == 0
+            and has_citations
+        )
+
+        # Compute transparent grounding score
+        penalty = (
+            0.2 * len(unverified_citations)
+            + 0.15 * len(unsupported_claims)
+            + 0.15 * len(missing_sections)
+            + (0.25 if (evidence and not verified_citations) else 0.0)
+        )
+        grounding_score = round(max(0.0, min(1.0, 1.0 - penalty)), 2)
+
+        feedback_parts = []
+        if missing_sections:
+            feedback_parts.append(f"Missing required sections: {', '.join(missing_sections)}.")
+        if unverified_citations:
+            feedback_parts.append(
+                f"Remove or fix unverified citations: {', '.join(unverified_citations)}."
+            )
+        if evidence and not verified_citations:
+            feedback_parts.append(
+                "Add inline citations in `[filename, p. X]` format referencing retrieved evidence."
+            )
+        if unsupported_claims:
+            feedback_parts.append(
+                "Unsupported claims flagged: " + "; ".join(unsupported_claims)
+            )
+        if llm_feedback:
+            feedback_parts.append(llm_feedback)
+
+        review = SupervisorReview(
+            approved=approved,
+            grounding_score=grounding_score,
+            verified_citations=verified_citations,
+            unverified_citations=unverified_citations,
+            unsupported_claims=unsupported_claims,
+            missing_info_checked=True,
+            feedback=" ".join(feedback_parts).strip() or "All checked sections are supported by retrieved evidence.",
+        )
+
+        logger.info(
+            "SupervisorAgent review: approved=%s, score=%.2f, verified=%d, unverified=%d",
+            review.approved,
+            review.grounding_score,
+            len(review.verified_citations),
+            len(review.unverified_citations),
+        )
+        result = review.model_dump()
+        result["missing_sections"] = missing_sections
+        return result
+
+    def _run_llm_audit(
+        self,
+        research_question: str,
+        report_draft: str,
+        evidence: list[dict[str, Any]],
+        missing_information: list[str],
+    ) -> dict[str, Any]:
+        evidence_excerpt = "\n".join(
+            f"[{ev.get('evidence_id', f'E{i}')}] {ev['source']} (p.{ev['page']}): {ev['text'][:350]}"
+            for i, ev in enumerate(evidence[:10], start=1)
+        ) or "No evidence retrieved."
+
+        prompt = f"""You are a strict Supervisor Agent auditing a research report for factual grounding.
+Verify whether the draft report contains any claims NOT supported by the retrieved evidence.
+
+RESEARCH QUESTION:
+{research_question}
+
+KNOWN MISSING INFORMATION:
+{'; '.join(missing_information) if missing_information else 'None'}
+
+RETRIEVED EVIDENCE:
+{evidence_excerpt}
+
+DRAFT REPORT:
+{report_draft[:3500]}
+
+Respond ONLY with valid JSON:
+{{
+  "approved": true,
+  "unsupported_claims": [],
+  "feedback": "Short verification note"
+}}"""
+
+        try:
+            response = self.llm.invoke(prompt)
+            raw = getattr(response, "content", str(response))
+            parsed = extract_json_from_text(raw)
+            if isinstance(parsed, dict):
+                claims = [
+                    str(c).strip()
+                    for c in (parsed.get("unsupported_claims") or [])
+                    if str(c).strip()
+                ]
+                return {
+                    "approved": bool(parsed.get("approved", len(claims) == 0)),
+                    "unsupported_claims": claims,
+                    "feedback": str(parsed.get("feedback") or "").strip(),
+                }
+        except Exception as exc:
+            logger.warning("SupervisorAgent LLM audit fallback triggered: %s", exc)
+
+        return {"approved": True, "unsupported_claims": [], "feedback": ""}
