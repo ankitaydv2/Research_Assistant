@@ -107,17 +107,36 @@ Respond ONLY with valid JSON matching this schema:
                         )
 
         if not tasks:
-            # Deterministic fallback derived from question & configured sections
-            for sec in sections[:4]:
+            # Deterministic fallback derived from question & configured sections with distinct queries
+            aspect_keywords = [
+                "overview compute infrastructure",
+                "storage databases networking",
+                "security identity shared responsibility",
+                "pricing cost management licensing",
+                "limitations missing details benchmarks",
+            ]
+            for idx, sec in enumerate(sections[:5]):
+                kw = aspect_keywords[idx % len(aspect_keywords)]
                 tasks.append(
                     ResearchSubTask(
                         id=len(tasks) + 1,
-                        title=f"{sec}: {research_question[:50]}",
-                        search_query=f"{research_question} {sec}",
+                        title=f"{sec}: {research_question[:45]}",
+                        search_query=f"{research_question[:60]} {kw}",
                     )
                 )
 
-        return tasks[:6]
+        # Deduplicate search_query across subtasks so Retriever never repeats identical searches
+        deduped: list[ResearchSubTask] = []
+        seen_q: set[str] = set()
+        for t in tasks:
+            q_norm = " ".join(t.search_query.lower().split())
+            if q_norm in seen_q:
+                q_norm = f"{q_norm} {t.title.lower()}"
+                t = ResearchSubTask(id=len(deduped) + 1, title=t.title, search_query=f"{t.search_query} {t.title[:30]}")
+            seen_q.add(q_norm)
+            deduped.append(ResearchSubTask(id=len(deduped) + 1, title=t.title, search_query=t.search_query))
+
+        return deduped[:6]
 
     def create_plan(self, research_question: str) -> str:
         """Backward-compatible helper returning a readable numbered plan string."""

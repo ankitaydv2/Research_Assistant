@@ -1,4 +1,4 @@
-"""Supervisor Agent: verifies report grounding, citation validity, and section completeness."""
+"""Supervisor Agent: audits report grounding, citation validity, section completeness, and escalation."""
 
 import re
 from typing import Any
@@ -12,7 +12,6 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# Matches citations like [AWS_Cloud_Overview_Sample.pdf, p. 1] or [doc.txt, page 2] or [Mock_Business_Benchmarks_API, Mock-API]
 _CITATION_PATTERN = re.compile(
     r"\[([A-Za-z0-9_.-]+\.(?:pdf|txt|md)|Mock_Business_Benchmarks_API)\s*(?:,\s*(?:p\.?|page)?\s*(\d+|Mock-API))?\]",
     flags=re.IGNORECASE,
@@ -35,6 +34,23 @@ class SupervisorAgent:
     ) -> dict[str, Any]:
         """Verify citations deterministically via verify_citation_tool and audit grounding via LLM."""
         target_sections = sections or list(DEFAULT_REPORT_SECTIONS)
+
+        # Safeguard: if no evidence exists, escalate to human rather than approving fabricated answers
+        if not evidence:
+            review = SupervisorReview(
+                approved=False,
+                grounding_score=0.0,
+                verified_citations=[],
+                unverified_citations=[],
+                unsupported_claims=["No reference evidence was retrieved from the document store."],
+                missing_info_checked=True,
+                escalation_required=True,
+                escalation_reason="No evidence available in ChromaDB. Upload and index documents before generating a report.",
+                feedback="Escalated: No evidence passages available to support a report.",
+            )
+            res = review.model_dump()
+            res["missing_sections"] = []
+            return res
 
         # 1. Deterministic section completeness check
         missing_sections = [
@@ -61,7 +77,7 @@ class SupervisorAgent:
                 if page_str
                 else source_name.lower() in retrieved_sources
             )
-            if tool_res.get("valid") and (in_retrieved or not evidence):
+            if tool_res.get("valid") and in_retrieved:
                 if label not in verified_citations:
                     verified_citations.append(label)
             else:
@@ -76,11 +92,12 @@ class SupervisorAgent:
             missing_information=missing_information or [],
         )
 
-        unsupported_claims = llm_audit.get("unsupported_claims", [])
+        # Deduplicate unsupported claims
+        unsupported_claims = list(dict.fromkeys(llm_audit.get("unsupported_claims", [])))
         llm_approved = llm_audit.get("approved", True)
         llm_feedback = llm_audit.get("feedback", "")
 
-        has_citations = len(verified_citations) > 0 or not evidence
+        has_citations = len(verified_citations) > 0
         approved = (
             bool(llm_approved)
             and len(unverified_citations) == 0
@@ -88,12 +105,11 @@ class SupervisorAgent:
             and has_citations
         )
 
-        # Compute transparent grounding score
         penalty = (
-            0.2 * len(unverified_citations)
+            0.25 * len(unverified_citations)
             + 0.15 * len(unsupported_claims)
             + 0.15 * len(missing_sections)
-            + (0.25 if (evidence and not verified_citations) else 0.0)
+            + (0.30 if not has_citations else 0.0)
         )
         grounding_score = round(max(0.0, min(1.0, 1.0 - penalty)), 2)
 
@@ -104,16 +120,21 @@ class SupervisorAgent:
             feedback_parts.append(
                 f"Remove or fix unverified citations: {', '.join(unverified_citations)}."
             )
-        if evidence and not verified_citations:
+        if not has_citations:
             feedback_parts.append(
                 "Add inline citations in `[filename, p. X]` format referencing retrieved evidence."
             )
         if unsupported_claims:
-            feedback_parts.append(
-                "Unsupported claims flagged: " + "; ".join(unsupported_claims)
-            )
+            feedback_parts.append("Unsupported claims flagged: " + "; ".join(unsupported_claims))
         if llm_feedback:
             feedback_parts.append(llm_feedback)
+
+        escalation_required = (not approved) or (grounding_score < 0.75)
+        escalation_reason = (
+            "Supervisor flagged unverified citations, missing sections, or low grounding score; human review required before export."
+            if escalation_required
+            else ""
+        )
 
         review = SupervisorReview(
             approved=approved,
@@ -122,15 +143,19 @@ class SupervisorAgent:
             unverified_citations=unverified_citations,
             unsupported_claims=unsupported_claims,
             missing_info_checked=True,
-            feedback=" ".join(feedback_parts).strip() or "All checked sections are supported by retrieved evidence.",
+            escalation_required=escalation_required,
+            escalation_reason=escalation_reason,
+            feedback=" ".join(feedback_parts).strip()
+            or "All checked sections are supported by retrieved evidence.",
         )
 
         logger.info(
-            "SupervisorAgent review: approved=%s, score=%.2f, verified=%d, unverified=%d",
+            "SupervisorAgent review: approved=%s, score=%.2f, verified=%d, unverified=%d, escalate=%s",
             review.approved,
             review.grounding_score,
             len(review.verified_citations),
             len(review.unverified_citations),
+            review.escalation_required,
         )
         result = review.model_dump()
         result["missing_sections"] = missing_sections
@@ -144,12 +169,16 @@ class SupervisorAgent:
         missing_information: list[str],
     ) -> dict[str, Any]:
         evidence_excerpt = "\n".join(
-            f"[{ev.get('evidence_id', f'E{i}')}] {ev['source']} (p.{ev['page']}): {ev['text'][:350]}"
-            for i, ev in enumerate(evidence[:10], start=1)
-        ) or "No evidence retrieved."
+            f"[{ev['source']}, p.{ev['page']}]: {' '.join(ev['text'].split())[:320]}"
+            for ev in evidence[:10]
+        )
 
-        prompt = f"""You are a strict Supervisor Agent auditing a research report for factual grounding.
-Verify whether the draft report contains any claims NOT supported by the retrieved evidence.
+        prompt = f"""You are a pragmatic Supervisor Agent auditing a research report for factual grounding.
+Check ONLY for genuine factual errors:
+- Claims contradicting the evidence or attributing one provider's service to another provider (e.g., claiming AWS offers Azure AKS or Azure offers EC2)
+- Fabricated metrics, prices, or certifications not in the evidence
+
+Do NOT flag minor wording paraphrases (for example, "application hosting and storage" vs "application hosting, storage" is VALID).
 
 RESEARCH QUESTION:
 {research_question}
@@ -167,7 +196,7 @@ Respond ONLY with valid JSON:
 {{
   "approved": true,
   "unsupported_claims": [],
-  "feedback": "Short verification note"
+  "feedback": "Concise verification note"
 }}"""
 
         try:

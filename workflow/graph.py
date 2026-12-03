@@ -109,9 +109,12 @@ def build_research_graph(
 
     def analysis_node(state: ResearchWorkflowState) -> dict[str, Any]:
         logger.info("Workflow node [analysis] starting.")
+        evidence = state.get("evidence") or []
+        if not evidence:
+            logger.warning("No evidence retrieved; triggering empty-evidence safeguard.")
         analysis = analyzer.analyze_evidence(
             research_question=state["question"],
-            evidence=state.get("evidence") or [],
+            evidence=evidence,
             subtasks=state.get("subtasks") or [],
         )
         checklist = list(analysis.get("key_findings") or [])

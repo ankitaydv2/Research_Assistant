@@ -63,6 +63,8 @@ ReSearchAssistant/
 │   └── mock_business_api.py      # Mock Business Benchmark API tool
 ├── workflow/
 │   └── graph.py                  # LangGraph 5-agent workflow controller
+├── evaluation/
+│   └── evaluator.py              # Retrieval recall & report groundedness evaluator (Phase 5)
 ├── exporter/
 │   └── report_exporter.py        # Markdown, DOCX, and JSON exporters
 ├── schemas/
@@ -117,12 +119,12 @@ In the UI you can:
 1. Upload additional `.pdf`, `.txt`, or `.md` documents in the sidebar and inspect indexed chunk counts.
 2. Choose or customize report sections (e.g., *Executive Summary*, *Key Findings*, *Comparative Analysis*, *Conflicting Information & Gaps*, *Recommendations*).
 3. Run the 5-agent LangGraph workflow with live step updates.
-4. Review and edit the **Evidence Checklist** (`Include`, `Status`, `Supporting Sources`) and inspect retrieved passages before exporting.
-5. Export the approved report as `.md`, `.docx`, or `.json`.
+4. Review and edit the **Evidence Checklist** (`Include`, `Status`, `Supporting Sources`), inspect conflicts and missing gaps, and click **Approve Evidence & Unlock Export** (Human-in-the-Loop Safeguard).
+5. Export the approved report as `.md`, `.docx`, or `.json` in Tab 2, and inspect retrieval & citation groundedness metrics in Tab 5.
 
 ### Option B: Command-Line Interface (CLI)
 ```powershell
-.\venv\Scripts\python.exe main.py --question "Compare AWS and Microsoft Azure for enterprise cloud computing, security, and pricing." --export all
+.\venv\Scripts\python.exe main.py --question "Compare AWS and Microsoft Azure for enterprise cloud computing, security, and pricing." --export all --eval
 ```
 
 ### Option C: Run the Test Suite

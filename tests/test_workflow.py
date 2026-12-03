@@ -156,3 +156,29 @@ def test_supervisor_catches_fabricated_citation_and_triggers_revision(tmp_path: 
         assert "nonexistent_report.pdf" not in state["report_draft"]
     finally:
         set_tool_indexer(None)
+
+
+def test_empty_index_triggers_escalation_safeguard(tmp_path: Path):
+    indexer = DocumentIndexer(
+        persist_dir=tmp_path / "chroma_empty",
+        collection_name="empty_test",
+        embedding_model=FakeEmbeddingModel(),
+    )
+    set_tool_indexer(indexer)
+    try:
+        req = ResearchRequest(
+            question="Compare AWS and Azure compute and identity.",
+            sections=["Executive Summary", "Key Findings"],
+            top_k=3,
+            max_revisions=1,
+            include_mock_api=False,
+        )
+        llm = ScriptedMockLLM(fabricate_first_draft=False)
+        state = run_research_workflow(request=req, llm=llm, indexer=indexer)
+
+        assert state["evidence"] == []
+        assert state["supervisor_review"]["approved"] is False
+        assert state["supervisor_review"]["escalation_required"] is True
+        assert "Insufficient evidence" in state["report_draft"]
+    finally:
+        set_tool_indexer(None)

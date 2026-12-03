@@ -157,4 +157,6 @@ class SupervisorReview(BaseModel):
     unverified_citations: list[str] = Field(default_factory=list)
     unsupported_claims: list[str] = Field(default_factory=list)
     missing_info_checked: bool = True
+    escalation_required: bool = False
+    escalation_reason: str = ""
     feedback: str = ""

@@ -1,4 +1,4 @@
-"""Retriever Agent: searches indexed documents via RAG tools and optional Mock Business API."""
+"""Retriever Agent: executes source-balanced RAG retrieval and optional Mock Business API lookup."""
 
 from typing import Any
 
@@ -14,9 +14,11 @@ from vectorstore.indexer import DocumentIndexer
 
 logger = get_logger(__name__)
 
+MAX_RETRIEVAL_QUERIES = 6
+
 
 class RetrieverAgent:
-    """Executes multi-query RAG retrieval across planned sub-tasks with source citations."""
+    """Executes deduplicated, source-balanced RAG retrieval across planned sub-tasks."""
 
     def __init__(self, indexer: DocumentIndexer | None = None):
         if indexer is not None:
@@ -43,7 +45,7 @@ class RetrieverAgent:
         top_k: int = 5,
         include_mock_api: bool = True,
     ) -> dict[str, Any]:
-        """Run retrieval for the main question and each planned sub-task, deduplicating passages."""
+        """Run source-balanced retrieval for unique sub-task queries with safeguards on query count."""
         tool_calls_log: list[dict[str, Any]] = []
         indexed_docs = list_indexed_documents_tool.invoke({})
         tool_calls_log.append(
@@ -54,15 +56,43 @@ class RetrieverAgent:
             }
         )
 
-        queries: list[tuple[int | None, str]] = [(None, question)]
+        # Build deduplicated query list (Phase 4 safeguard: cap total queries)
+        queries: list[tuple[int | None, str]] = []
+        seen_queries: set[str] = set()
+
+        def _add_query(subtask_id: int | None, q_text: str) -> None:
+            norm = " ".join(q_text.lower().split()).strip()
+            if norm and norm not in seen_queries and len(queries) < MAX_RETRIEVAL_QUERIES:
+                seen_queries.add(norm)
+                queries.append((subtask_id, q_text.strip()))
+
+        _add_query(None, question)
         for task in subtasks:
             q = task.get("search_query") or task.get("title") or ""
-            if q.strip():
-                queries.append((task.get("id"), q.strip()))
+            _add_query(task.get("id"), q)
 
         seen_keys: set[tuple[str, int | str, str]] = set()
-        merged_evidence: list[dict[str, Any]] = []
+        per_source_hits: dict[str, list[dict[str, Any]]] = {}
 
+        def _record_hits(hits: list[dict[str, Any]], subtask_id: int | None) -> None:
+            for hit in hits:
+                src = str(hit["source"])
+                dedup_key = (src, hit["page"], hit["text"][:100])
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                per_source_hits.setdefault(src, []).append(
+                    {
+                        "text": hit["text"],
+                        "source": src,
+                        "page": hit["page"],
+                        "distance": hit.get("distance"),
+                        "origin": "document",
+                        "subtask_id": subtask_id,
+                    }
+                )
+
+        # 1. Global semantic search across unique queries
         for subtask_id, query in queries:
             hits = search_documents_tool.invoke({"query": query, "top_k": top_k})
             tool_calls_log.append(
@@ -72,34 +102,45 @@ class RetrieverAgent:
                     "result_count": len(hits),
                 }
             )
-            for hit in hits:
-                dedup_key = (
-                    str(hit["source"]),
-                    hit["page"],
-                    hit["text"][:100],
+            _record_hits(hits, subtask_id)
+
+        # 2. Ensure balanced per-source coverage when <= 5 documents are indexed
+        if 1 < len(indexed_docs) <= 5:
+            per_doc_k = min(3, max(2, top_k // 2 + 1))
+            for doc in indexed_docs:
+                src_name = doc["source"]
+                hits = search_documents_tool.invoke(
+                    {"query": question, "top_k": per_doc_k, "source_filter": src_name}
                 )
-                if dedup_key in seen_keys:
-                    continue
-                seen_keys.add(dedup_key)
-                merged_evidence.append(
+                tool_calls_log.append(
                     {
-                        "text": hit["text"],
-                        "source": hit["source"],
-                        "page": hit["page"],
-                        "distance": hit.get("distance"),
-                        "origin": "document",
-                        "subtask_id": subtask_id,
+                        "tool": "search_documents",
+                        "args": {"query": question, "top_k": per_doc_k, "source_filter": src_name},
+                        "result_count": len(hits),
                     }
                 )
+                _record_hits(hits, None)
 
-        # Sort document passages by closest semantic distance first
-        merged_evidence.sort(
-            key=lambda item: item["distance"] if item["distance"] is not None else 999.0
-        )
+        # Sort each source's passages by distance, then round-robin interleave for balanced synthesis
+        for src in per_source_hits:
+            per_source_hits[src].sort(
+                key=lambda item: item["distance"] if item["distance"] is not None else 999.0
+            )
 
-        # Keep top N*2 most relevant document passages to fit cleanly in small LLM context
+        selected_evidence: list[dict[str, Any]] = []
         max_doc_passages = max(top_k * 2, 8)
-        selected_evidence = merged_evidence[:max_doc_passages]
+        idx_cursor = 0
+        ordered_sources = sorted(per_source_hits.keys())
+        while len(selected_evidence) < max_doc_passages:
+            added_any = False
+            for src in ordered_sources:
+                bucket = per_source_hits[src]
+                if idx_cursor < len(bucket) and len(selected_evidence) < max_doc_passages:
+                    selected_evidence.append(bucket[idx_cursor])
+                    added_any = True
+            if not added_any:
+                break
+            idx_cursor += 1
 
         if include_mock_api:
             mock_records = fetch_business_benchmarks.invoke({"topic": question})
@@ -122,12 +163,11 @@ class RetrieverAgent:
                     }
                 )
 
-        # Assign stable E1..En IDs
         for idx, item in enumerate(selected_evidence, start=1):
             item["evidence_id"] = f"E{idx}"
 
         logger.info(
-            "RetrieverAgent collected %d evidence items (%d indexed docs, mock_api=%s).",
+            "RetrieverAgent collected %d balanced evidence items (%d indexed docs, mock_api=%s).",
             len(selected_evidence),
             len(indexed_docs),
             include_mock_api,
@@ -137,10 +177,3 @@ class RetrieverAgent:
             "indexed_documents": indexed_docs,
             "tool_calls": tool_calls_log,
         }
-
-
-if __name__ == "__main__":
-    retriever = RetrieverAgent()
-    results = retriever.retrieve("What are the cloud computing services?")
-    for index, item in enumerate(results, start=1):
-        print(f"Evidence {index}: {item['source']} (p.{item['page']}) - {item['text'][:180]}")

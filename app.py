@@ -13,6 +13,7 @@ from config import (
     DEFAULT_TOP_K,
     OLLAMA_MODEL,
 )
+from evaluation.evaluator import evaluate_report_groundedness, evaluate_retrieval_quality
 from exporter.report_exporter import (
     build_export_markdown,
     export_docx,
@@ -55,17 +56,40 @@ def init_session_state() -> None:
         "checklist_df": None,
         "edited_report": "",
         "custom_sections": list(DEFAULT_REPORT_SECTIONS),
+        "human_approved_export": False,
+        "eval_benchmark": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
 
 
+def _build_reviewed_checklist() -> list[dict]:
+    current_df = st.session_state.get("checklist_df")
+    reviewed: list[dict] = []
+    if current_df is not None and not current_df.empty:
+        for row in current_df.to_dict(orient="records"):
+            reviewed.append(
+                {
+                    "finding_id": row["ID"],
+                    "finding": row["Finding"],
+                    "supporting_sources": [
+                        s.strip()
+                        for s in str(row["Supporting Sources"]).split(",")
+                        if s.strip()
+                    ],
+                    "support_status": row["Status"],
+                    "notes": row["Notes"],
+                    "approved_for_export": bool(row["Include"]),
+                }
+            )
+    return reviewed
+
+
 def render_sidebar(indexer: DocumentIndexer) -> tuple[list[str], int, int, bool]:
     """Render sidebar for system health, document uploads/indexing, and report settings."""
     st.sidebar.title("Research Workspace")
 
-    # 1. System & Model Health
     health = check_ollama_health()
     if health["reachable"] and health["model_ready"]:
         st.sidebar.success(f"Ollama Ready: `{OLLAMA_MODEL}`")
@@ -78,7 +102,6 @@ def render_sidebar(indexer: DocumentIndexer) -> tuple[list[str], int, int, bool]
             f"Ollama unreachable. Start Ollama (`ollama serve`) with `{OLLAMA_MODEL}`."
         )
 
-    # 2. Document Upload & Indexing
     st.sidebar.subheader("Reference Documents (RAG)")
     uploaded_files = st.sidebar.file_uploader(
         "Upload PDF, TXT, or MD reports",
@@ -123,8 +146,6 @@ def render_sidebar(indexer: DocumentIndexer) -> tuple[list[str], int, int, bool]
         st.sidebar.warning("No documents indexed yet.")
 
     st.sidebar.divider()
-
-    # 3. Configurable Report Sections & Workflow Controls
     st.sidebar.subheader("Report Configuration")
     selected_sections = st.sidebar.multiselect(
         "Report Sections (ordered)",
@@ -139,7 +160,7 @@ def render_sidebar(indexer: DocumentIndexer) -> tuple[list[str], int, int, bool]
             st.session_state["custom_sections"].append(sec_clean)
             st.rerun()
 
-    top_k = st.sidebar.slider("Passages per sub-task (top-k)", 2, 12, DEFAULT_TOP_K)
+    top_k = st.sidebar.slider("Passages per sub-task (top-k)", 2, 10, DEFAULT_TOP_K)
     max_revisions = st.sidebar.slider("Max Supervisor Revisions", 0, 3, DEFAULT_MAX_REVISIONS)
     include_mock_api = st.sidebar.checkbox(
         "Include Mock Business Benchmark API",
@@ -158,23 +179,22 @@ def main() -> None:
     st.title("Intelligent Multi-Agent Research & Report Assistant")
     st.caption(
         "Local LangGraph workflow: **Planner → Retriever → Analysis → Writer ⇄ Supervisor** "
-        "| Grounded in ChromaDB RAG with source-level citations and pre-export evidence review."
+        "| Source-balanced ChromaDB RAG, Evidence Review Gate, and Multi-Format Export."
     )
 
-    # Preset buttons
     preset_cols = st.columns(len(SAMPLE_QUESTIONS))
     for idx, preset in enumerate(SAMPLE_QUESTIONS):
         if preset_cols[idx].button(f"Sample {idx + 1}", help=preset, use_container_width=True):
             st.session_state["question_input"] = preset
 
-    question = st.text_area(
-        "Business Research Question or Topic",
-        key="question_input",
-        height=90,
-        placeholder="Enter a topic or business question to investigate across your indexed reports...",
-    )
-
-    run_clicked = st.button("Run Multi-Agent Research", type="primary")
+    with st.form("research_query_form", clear_on_submit=False):
+        question = st.text_area(
+            "Business Research Question or Topic",
+            key="question_input",
+            height=90,
+            placeholder="Enter a topic or business question to investigate across your indexed reports...",
+        )
+        run_clicked = st.form_submit_button("Run Multi-Agent Research", type="primary")
 
     if run_clicked:
         try:
@@ -197,7 +217,7 @@ def main() -> None:
             )
             return
 
-        with st.status("Executing 5-agent research workflow...", expanded=True) as status_box:
+        with st.status("Running 5-agent workflow (Planner → Retriever → Analysis → Writer → Supervisor)...", expanded=True) as status_box:
             def on_progress(agent_name: str, update: dict) -> None:
                 trace = update.get("agent_trace") or []
                 latest = trace[-1]["summary"] if trace else "Done"
@@ -211,6 +231,7 @@ def main() -> None:
                 )
                 st.session_state["workflow_result"] = result
                 st.session_state["edited_report"] = result.get("report_draft", "")
+                st.session_state["human_approved_export"] = False
                 checklist_items = result.get("evidence_checklist") or []
                 st.session_state["checklist_df"] = pd.DataFrame(
                     [
@@ -225,7 +246,11 @@ def main() -> None:
                         for item in checklist_items
                     ]
                 )
-                status_box.update(label="Research workflow completed!", state="complete", expanded=False)
+                status_box.update(
+                    label="Workflow complete! Review the Evidence Checklist below before exporting.",
+                    state="complete",
+                    expanded=False,
+                )
             except Exception as exc:
                 logger.exception("Workflow execution error")
                 status_box.update(label="Workflow failed", state="error")
@@ -234,7 +259,10 @@ def main() -> None:
 
     result = st.session_state.get("workflow_result")
     if not result:
-        st.info("Upload or select documents in the sidebar, enter a research question above, and click **Run Multi-Agent Research**.")
+        st.info(
+            "Select or upload documents in the sidebar, enter a research question above, "
+            "and click **Run Multi-Agent Research**."
+        )
         return
 
     review = result.get("supervisor_review") or {}
@@ -242,26 +270,37 @@ def main() -> None:
     evidence = result.get("evidence") or []
 
     # Top KPI strip
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Supervisor Verdict", "APPROVED" if review.get("approved") else "NEEDS REVIEW")
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Supervisor Verdict", "APPROVED" if review.get("approved") else "ESCALATED")
     k2.metric("Grounding Score", f"{int(round(review.get('grounding_score', 0) * 100))}%")
     k3.metric("Verified Citations", len(review.get("verified_citations") or []))
     k4.metric("Evidence Passages", len(evidence))
+    k5.metric(
+        "Export Gate",
+        "UNLOCKED" if st.session_state["human_approved_export"] else "REVIEW REQUIRED",
+    )
 
-    tab_review, tab_report, tab_plan, tab_trace = st.tabs(
+    if review.get("escalation_required"):
+        st.warning(
+            f"**Supervisor Escalation Notice:** {review.get('escalation_reason') or review.get('feedback')} "
+            "Please carefully verify the Evidence Checklist and report draft before approving export."
+        )
+
+    tab_review, tab_report, tab_plan, tab_trace, tab_eval = st.tabs(
         [
-            "1. Evidence Review & Checklist",
+            "1. Evidence Review & Approval",
             "2. Report Preview & Export",
             "3. Research Plan & Tool Calls",
             "4. Agent Trace & Audit",
+            "5. Retrieval & Grounding Eval",
         ]
     )
 
     with tab_review:
-        st.subheader("Interactive Evidence Checklist (Review Before Export)")
+        st.subheader("Step 1 of 2: Review Evidence Checklist Before Exporting")
         st.caption(
-            "Verify each key finding against its supporting source documents. "
-            "Uncheck **Include** for any finding you want excluded from the exported checklist."
+            "Inspect each key finding and its supporting source citations. "
+            "Uncheck **Include** for any finding you want excluded, then click **Approve Evidence & Unlock Export**."
         )
         df = st.session_state.get("checklist_df")
         if df is not None and not df.empty:
@@ -284,6 +323,25 @@ def main() -> None:
         else:
             st.warning("No structured checklist items were generated.")
 
+        reviewed_checklist = _build_reviewed_checklist()
+        approved_count = sum(1 for item in reviewed_checklist if item["approved_for_export"])
+
+        gate_c1, gate_c2 = st.columns([2, 3])
+        with gate_c1:
+            if st.button(
+                f"Approve Evidence & Unlock Export ({approved_count}/{len(reviewed_checklist)} findings)",
+                type="primary",
+                use_container_width=True,
+            ):
+                st.session_state["human_approved_export"] = True
+                st.success("Evidence approved! Open Tab **2. Report Preview & Export** to download or save.")
+        with gate_c2:
+            if st.session_state["human_approved_export"]:
+                st.info("Human verification recorded. Export options are unlocked in Tab 2.")
+            else:
+                st.warning("Export is currently locked until you approve the Evidence Checklist.")
+
+        st.divider()
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("#### Conflicting Information")
@@ -312,7 +370,7 @@ def main() -> None:
                 st.write(ev["text"])
 
     with tab_report:
-        st.subheader("Report Preview & Export")
+        st.subheader("Step 2 of 2: Report Preview & Export")
 
         if review.get("unverified_citations"):
             st.error(f"Unverified citations flagged: {', '.join(review['unverified_citations'])}")
@@ -329,87 +387,77 @@ def main() -> None:
         else:
             st.markdown(st.session_state["edited_report"])
 
-        # Convert current edited checklist DataFrame back into dicts for export
-        reviewed_checklist = []
-        current_df = st.session_state.get("checklist_df")
-        if current_df is not None and not current_df.empty:
-            for row in current_df.to_dict(orient="records"):
-                reviewed_checklist.append(
-                    {
-                        "finding_id": row["ID"],
-                        "finding": row["Finding"],
-                        "supporting_sources": [
-                            s.strip() for s in str(row["Supporting Sources"]).split(",") if s.strip()
-                        ],
-                        "support_status": row["Status"],
-                        "notes": row["Notes"],
-                        "approved_for_export": bool(row["Include"]),
-                    }
-                )
+        reviewed_checklist = _build_reviewed_checklist()
 
         st.divider()
         st.markdown("#### Export Approved Report")
-        compiled_md = build_export_markdown(
-            report_text=st.session_state["edited_report"],
-            evidence_checklist=reviewed_checklist,
-            supervisor_review=review,
-            include_only_approved=True,
-        )
-
-        col_e1, col_e2, col_e3 = st.columns(3)
-        with col_e1:
-            st.download_button(
-                "Download Markdown (.md)",
-                data=compiled_md,
-                file_name="research_report.md",
-                mime="text/markdown",
-                use_container_width=True,
+        if not st.session_state["human_approved_export"]:
+            st.warning(
+                "Export locked (Human-in-the-Loop Safeguard): Review the Evidence Checklist in "
+                "**Tab 1** and click **Approve Evidence & Unlock Export** first."
             )
-            if st.button("Save .md to outputs/", use_container_width=True):
-                saved = export_markdown(
-                    st.session_state["edited_report"], reviewed_checklist, review
+        else:
+            compiled_md = build_export_markdown(
+                report_text=st.session_state["edited_report"],
+                evidence_checklist=reviewed_checklist,
+                supervisor_review=review,
+                include_only_approved=True,
+            )
+
+            col_e1, col_e2, col_e3 = st.columns(3)
+            with col_e1:
+                st.download_button(
+                    "Download Markdown (.md)",
+                    data=compiled_md,
+                    file_name="research_report.md",
+                    mime="text/markdown",
+                    use_container_width=True,
                 )
-                st.success(f"Saved: `{saved}`")
+                if st.button("Save .md to outputs/", use_container_width=True):
+                    saved = export_markdown(
+                        st.session_state["edited_report"], reviewed_checklist, review
+                    )
+                    st.success(f"Saved: `{saved}`")
 
-        with col_e2:
-            docx_path = export_docx(
-                st.session_state["edited_report"],
-                reviewed_checklist,
-                review,
-                output_path=Path("outputs") / "_latest_preview.docx",
-            )
-            st.download_button(
-                "Download Word (.docx)",
-                data=docx_path.read_bytes(),
-                file_name="research_report.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
-            )
-            if st.button("Save .docx to outputs/", use_container_width=True):
-                saved = export_docx(
-                    st.session_state["edited_report"], reviewed_checklist, review
+            with col_e2:
+                docx_path = export_docx(
+                    st.session_state["edited_report"],
+                    reviewed_checklist,
+                    review,
+                    output_path=Path("outputs") / "_latest_preview.docx",
                 )
-                st.success(f"Saved: `{saved}`")
+                st.download_button(
+                    "Download Word (.docx)",
+                    data=docx_path.read_bytes(),
+                    file_name="research_report.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                )
+                if st.button("Save .docx to outputs/", use_container_width=True):
+                    saved = export_docx(
+                        st.session_state["edited_report"], reviewed_checklist, review
+                    )
+                    st.success(f"Saved: `{saved}`")
 
-        with col_e3:
-            json_path = export_json(
-                {
-                    "question": result.get("question"),
-                    "objective": result.get("objective"),
-                    "subtasks": result.get("subtasks"),
-                    "evidence_checklist": reviewed_checklist,
-                    "supervisor_review": review,
-                    "report_markdown": st.session_state["edited_report"],
-                },
-                output_path=Path("outputs") / "_latest_preview.json",
-            )
-            st.download_button(
-                "Download Structured JSON (.json)",
-                data=json_path.read_bytes(),
-                file_name="research_report.json",
-                mime="application/json",
-                use_container_width=True,
-            )
+            with col_e3:
+                json_path = export_json(
+                    {
+                        "question": result.get("question"),
+                        "objective": result.get("objective"),
+                        "subtasks": result.get("subtasks"),
+                        "evidence_checklist": reviewed_checklist,
+                        "supervisor_review": review,
+                        "report_markdown": st.session_state["edited_report"],
+                    },
+                    output_path=Path("outputs") / "_latest_preview.json",
+                )
+                st.download_button(
+                    "Download Structured JSON (.json)",
+                    data=json_path.read_bytes(),
+                    file_name="research_report.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
 
     with tab_plan:
         st.subheader("Research Objective & Planned Sub-Tasks")
@@ -428,6 +476,28 @@ def main() -> None:
             st.markdown(f"- **{step['agent']}**: {step['summary']}")
         st.subheader("Supervisor Audit Details")
         st.json(review)
+
+    with tab_eval:
+        st.subheader("Current Report Groundedness Metrics")
+        grounding_metrics = evaluate_report_groundedness(result)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Citation Precision", f"{int(grounding_metrics['citation_precision'] * 100)}%")
+        m2.metric("Verified / Total Citations", f"{grounding_metrics['verified_inline_citations']}/{grounding_metrics['total_inline_citations']}")
+        m3.metric("Checklist Support Ratio", f"{int(grounding_metrics['checklist_support_ratio'] * 100)}%")
+        m4.metric("Indexed Doc Coverage", f"{int(grounding_metrics['indexed_doc_coverage'] * 100)}%")
+
+        st.divider()
+        st.subheader("RAG Retrieval Benchmark (Phase 5)")
+        if st.button("Run Retrieval Quality Benchmark"):
+            st.session_state["eval_benchmark"] = evaluate_retrieval_quality(indexer)
+
+        bench = st.session_state.get("eval_benchmark")
+        if bench:
+            b1, b2, b3 = st.columns(3)
+            b1.metric("Benchmark Cases", bench["cases_evaluated"])
+            b2.metric("Avg Source Recall", f"{int(bench['avg_source_recall'] * 100)}%")
+            b3.metric("Avg Key-Term Recall", f"{int(bench['avg_term_recall'] * 100)}%")
+            st.dataframe(pd.DataFrame(bench["details"]), use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":

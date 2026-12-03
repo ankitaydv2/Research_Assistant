@@ -14,12 +14,14 @@ def get_llm(
     model: str = OLLAMA_MODEL,
     temperature: float = OLLAMA_TEMPERATURE,
     base_url: str = OLLAMA_BASE_URL,
+    num_ctx: int = 4096,
 ) -> ChatOllama:
-    """Create a configured ChatOllama instance."""
+    """Create a configured ChatOllama instance with adequate context window."""
     return ChatOllama(
         model=model,
         temperature=temperature,
         base_url=base_url,
+        num_ctx=num_ctx,
     )
 
 

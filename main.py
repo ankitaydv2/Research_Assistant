@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from agents.llm_factory import check_ollama_health
 from config import DEFAULT_REPORT_SECTIONS, OLLAMA_MODEL
+from evaluation.evaluator import evaluate_report_groundedness, evaluate_retrieval_quality
 from exporter.report_exporter import export_docx, export_json, export_markdown
 from schemas.models import ResearchRequest
 from utils.logger import get_logger
@@ -51,6 +52,11 @@ def main() -> int:
         choices=["md", "docx", "json", "all"],
         default="md",
         help="Export format saved into outputs/.",
+    )
+    parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="Run Phase 5 retrieval quality and report groundedness evaluation.",
     )
 
     args = parser.parse_args()
@@ -98,9 +104,17 @@ def main() -> int:
     print("\n================ SUPERVISOR AUDIT ================\n")
     print(
         f"Approved: {review.get('approved')} | Grounding Score: {review.get('grounding_score')} | "
-        f"Verified Citations: {len(review.get('verified_citations') or [])}"
+        f"Verified Citations: {len(review.get('verified_citations') or [])} | "
+        f"Escalation Required: {review.get('escalation_required', False)}"
     )
     print(f"Notes: {review.get('feedback')}")
+
+    if args.eval:
+        print("\n================ PHASE 5 EVALUATION ================\n")
+        ret_eval = evaluate_retrieval_quality(indexer)
+        rep_eval = evaluate_report_groundedness(dict(result))
+        print("Retrieval Benchmark:", ret_eval)
+        print("Report Groundedness:", rep_eval)
 
     if args.export in {"md", "all"}:
         md_path = export_markdown(report_text, checklist, review)
