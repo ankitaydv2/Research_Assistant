@@ -151,3 +151,6 @@ In the UI you can:
 - **Document scope**: Claims are strictly bounded to uploaded/indexed `.pdf`, `.txt`, and `.md` files (plus optional synthetic Mock Business API metrics when enabled). Scanned image-only PDFs without embedded text require OCR preprocessing.
 - **Mock Business API**: `Mock_Business_Benchmarks_API` returns static synthetic reference benchmarks for demonstration purposes and is clearly tagged so it is never confused with primary uploaded documents.
 - **Prototype scale**: Designed for small-to-medium local document collections in ChromaDB rather than high-concurrency multi-tenant production traffic.
+
+### Live  Demo 
+https://researchassistant12.streamlit.app/
